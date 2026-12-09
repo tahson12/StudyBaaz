@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 
 RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir -U yt-dlp bgutil-ytdlp-pot-provider
+    && /opt/venv/bin/pip install --no-cache-dir -U "yt-dlp[default]" bgutil-ytdlp-pot-provider
 
 ENV PATH="/opt/venv/bin:${PATH}"
 
