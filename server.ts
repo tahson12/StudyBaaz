@@ -155,18 +155,16 @@ const inFlight = new Map<string, Promise<Record<string, unknown>>>();
 async function extractFreshStreams(ytId: string) {
   const decodedCookies = decodeCookies(YT_COOKIES);
   const hasCookies = Boolean(decodedCookies.trim());
-  const args = [
-    "--no-cache-dir",
-    "--extractor-args",
-    hasCookies ? "youtube:player_client=web_safari,tv" : "youtube:player_client=visionos",
-    "-J",
-  ];
+  const args = ["--no-cache-dir"];
 
   if (hasCookies) {
     await Deno.writeTextFile("/tmp/cookies.txt", decodedCookies);
     args.push("--cookies", "/tmp/cookies.txt");
+    args.push("--extractor-args", "youtube:player_client=default,mweb,web_safari");
+  } else {
+    args.push("--extractor-args", "youtube:player_client=visionos");
   }
-  args.push(`https://www.youtube.com/watch?v=${ytId}`);
+  args.push("-J", `https://www.youtube.com/watch?v=${ytId}`);
 
   const cmd = new Deno.Command("yt-dlp", { args, stdout: "piped", stderr: "piped" });
   const out = await cmd.output();
@@ -192,7 +190,6 @@ async function extractFreshStreams(ytId: string) {
     throw new Error(`No playable formats found. Available: ${summary}`);
   }
 
-  // Real YouTube expiry (~6h from generation)
   const expMatch = sampleUrl.match(/(?:\/expire\/|[?&]expire=)(\d+)/);
   const nowSec = Math.floor(Date.now() / 1000);
   const expiresAt = expMatch ? parseInt(expMatch[1], 10) : nowSec + 21600;
@@ -230,7 +227,6 @@ function getOrRunExtract(ytId: string) {
 
 let batchRefreshRunning = false;
 
-// Refresh videos older than 5h 30m (<= 30 mins remaining before 6h expiry)
 async function refreshExpiringVideos(forceAll = false) {
   if (batchRefreshRunning) return { started: false, reason: "Already running" };
   batchRefreshRunning = true;
@@ -244,7 +240,7 @@ async function refreshExpiringVideos(forceAll = false) {
     const targets = rows.filter((r) => {
       if (forceAll) return true;
       const noQualities = !r.qualities || Object.keys(r.qualities).length === 0;
-      const after5h30m = (r.expires_at || 0) <= nowSec + 1800; // <= 30m left (5h30m passed)
+      const after5h30m = (r.expires_at || 0) <= nowSec + 1800;
       return noQualities || after5h30m;
     });
 
@@ -270,7 +266,6 @@ async function refreshExpiringVideos(forceAll = false) {
   }
 }
 
-// Built-in auto-check every 15 minutes
 setInterval(() => {
   refreshExpiringVideos(false).catch((e) => console.error("Auto-refresh error:", e));
 }, 15 * 60 * 1000);
@@ -285,18 +280,23 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
   if (url.pathname === "/") {
     const ck = decodeCookies(YT_COOKIES);
     const lines = ck ? ck.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).length : 0;
+    let potServer = false;
+    try {
+      const r = await fetch("http://127.0.0.1:4416/ping");
+      potServer = r.status < 500;
+    } catch {
+      potServer = false;
+    }
     return json({
       ok: true,
       service: "YouTube Stream Backend Running",
       cookies_loaded: lines > 0,
       cookies_lines: lines,
-      has_netscape_header: /^#\s*(Netscape\s+)?HTTP\s+Cookie\s+File/i.test(ck),
-      has_tabs: ck.includes("\t"),
+      pot_server: potServer,
       batch_refresh_running: batchRefreshRunning,
     });
   }
 
-  // Trigger refresh (for 1-click Admin button, Cron-Job, or GitHub Actions)
   if (url.pathname === "/api/refresh-all") {
     const pass = req.headers.get("x-admin-password") || url.searchParams.get("key") || "";
     if (pass !== ADMIN_PASSWORD) return json({ error: "Wrong admin password" }, 401);
@@ -340,7 +340,6 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
       const data = await res.json();
       if (!res.ok) return json({ error: data }, res.status);
 
-      // Background pre-warm immediately on submit
       getOrRunExtract(ytId);
 
       return json({ ok: true, youtube_id: ytId, data }, 200);
@@ -359,7 +358,6 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
       const rows = await dbRes.json();
       const row = Array.isArray(rows) ? rows[0] : null;
 
-      // Fast load from DB if not yet expired (> 2 mins remaining)
       if (row && row.expires_at > nowSec + 120 && row.qualities && Object.keys(row.qualities).length > 0) {
         return json({ ...row, cached: true });
       }
