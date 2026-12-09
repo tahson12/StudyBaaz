@@ -14,11 +14,10 @@ ENV PATH="/opt/venv/bin:${PATH}"
 RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
     && cd /opt/bgutil/server && npm ci && npx tsc
 
-RUN useradd -m -u 1000 user
-USER user
-WORKDIR /home/user/app
+USER node
+WORKDIR /home/node/app
 
-COPY --chown=user server.ts .
+COPY --chown=node server.ts .
 
 EXPOSE 10000
 CMD ["sh", "-c", "node /opt/bgutil/server/build/main.js & sleep 2 && deno run --allow-net --allow-run --allow-env --allow-read --allow-write=/tmp server.ts"]
