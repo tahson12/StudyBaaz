@@ -61,6 +61,7 @@ function pickFormats(formats: Array<Record<string, unknown>>) {
     const tbr = Number(f.tbr || f.abr || 0);
     const height = Number(f.height || 0);
 
+    // Audio stream detection
     const isAudio =
       (vcodec === "none" || !height) &&
       (acodec !== "none" || resolution.includes("audio") || note.includes("audio") || formatId.startsWith("233") || formatId.startsWith("234"));
@@ -77,6 +78,7 @@ function pickFormats(formats: Array<Record<string, unknown>>) {
       continue;
     }
 
+    // Video stream detection (144p to 1080p+)
     if (height >= 144 && vcodec !== "none" && !resolution.includes("audio")) {
       const label = `${height}p`;
       let score = tbr;
@@ -96,14 +98,15 @@ function pickFormats(formats: Array<Record<string, unknown>>) {
 const inFlight = new Map<string, Promise<Record<string, unknown>>>();
 
 async function extractFreshStreams(ytId: string) {
-  // PO Token (bgutil) দিয়ে কোনো কুকি ছাড়াই সম্পূর্ণ স্বয়ংক্রিয় এক্সট্র্যাকশন
+  // player_skip=webpage avoids the 429 error completely
+  // tv,web_embedded,android provide all resolutions without bot checks
   const args = [
     "--cache-dir",
     "/tmp/yt-dlp-cache",
     "--remote-components",
     "ejs:github",
     "--extractor-args",
-    "youtube:player_client=tv_embedded,web,mweb",
+    "youtube:player_client=tv,web_embedded,android;player_skip=webpage",
     "-J",
     `https://www.youtube.com/watch?v=${ytId}`,
   ];
@@ -199,7 +202,6 @@ async function refreshExpiringVideos(forceAll = false) {
   }
 }
 
-// প্রতি ১৫ মিনিটে ব্যাকগ্রাউন্ড অটো-রিফ্রেশ
 setInterval(() => {
   refreshExpiringVideos(false).catch((e) => console.error("Auto-refresh error:", e));
 }, 15 * 60 * 1000);
@@ -221,7 +223,7 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
     }
     return json({
       ok: true,
-      service: "24/7 Cloud Stream Backend (Zero-Cookie Mode)",
+      service: "24/7 Cloud Stream Backend Running",
       pot_server: potServer,
       batch_refresh_running: batchRefreshRunning,
     });
