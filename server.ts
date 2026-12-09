@@ -3,7 +3,6 @@ const RAW_SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
 const SUPABASE_URL = RAW_SUPABASE_URL.replace(/\/+$/, "").replace(/\/rest\/v1$/, "");
 const SUPABASE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
 const ADMIN_PASSWORD = Deno.env.get("ADMIN_PASSWORD") || "admin123";
-const YT_COOKIES = Deno.env.get("YOUTUBE_COOKIES") || "";
 
 const corsHeaders = {
   "access-control-allow-origin": "*",
@@ -16,65 +15,6 @@ function json(data: unknown, status = 200) {
     status,
     headers: { "content-type": "application/json; charset=utf-8", ...corsHeaders },
   });
-}
-
-function decodeCookies(raw: string): string {
-  let t = raw.trim();
-  if (!t) return "";
-
-  if (!t.includes("\t") && !t.startsWith("#") && !t.startsWith("[") && !t.startsWith("{")) {
-    try {
-      const clean = t.replace(/\s+/g, "");
-      const bytes = Uint8Array.from(atob(clean), (c) => c.charCodeAt(0));
-      if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-        t = new TextDecoder("utf-16le").decode(bytes.slice(2));
-      } else {
-        t = new TextDecoder("utf-8").decode(bytes);
-      }
-    } catch {
-      // keep t as-is
-    }
-  }
-
-  t = t.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
-
-  if (t.startsWith("[")) {
-    try {
-      const arr = JSON.parse(t);
-      if (Array.isArray(arr)) {
-        const out = ["# Netscape HTTP Cookie File"];
-        for (const c of arr) {
-          if (!c || !c.domain || !c.name) continue;
-          const domain = String(c.domain);
-          const sub = domain.startsWith(".") ? "TRUE" : "FALSE";
-          const path = String(c.path || "/");
-          const secure = c.secure ? "TRUE" : "FALSE";
-          const exp = c.expirationDate ? Math.floor(Number(c.expirationDate)) : 0;
-          out.push(`${domain}\t${sub}\t${path}\t${secure}\t${exp}\t${c.name}\t${c.value ?? ""}`);
-        }
-        return out.join("\n") + "\n";
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const lines = t.split("\n").map((l) => l.trimEnd());
-  while (lines.length && !lines[0].trim()) lines.shift();
-
-  const fixedLines = lines.map((line) => {
-    const s = line.trim();
-    if (!s || s.startsWith("#")) return line;
-    if (s.includes("\t")) return s;
-    const m = s.match(/^(\S+)\s+(TRUE|FALSE)\s+(\S+)\s+(TRUE|FALSE)\s+(\d+)\s+(\S+)\s+(.*)$/i);
-    if (m) return `${m[1]}\t${m[2].toUpperCase()}\t${m[3]}\t${m[4].toUpperCase()}\t${m[5]}\t${m[6]}\t${m[7]}`;
-    return s;
-  });
-
-  if (fixedLines.length && !/^#\s*(Netscape\s+)?HTTP\s+Cookie\s+File/i.test(fixedLines[0])) {
-    fixedLines.unshift("# Netscape HTTP Cookie File");
-  }
-  return fixedLines.join("\n") + "\n";
 }
 
 function extractYoutubeId(input: string): string | null {
@@ -102,7 +42,7 @@ async function sbFetch(path: string, init: RequestInit = {}) {
   });
 }
 
-function pickFormats(formats: Array<Record<string, unknown>>, wantProto: "m3u8" | "https") {
+function pickFormats(formats: Array<Record<string, unknown>>) {
   let audioUrl = "";
   let bestAudioScore = -1;
   const qualities: Record<string, string> = {};
@@ -112,20 +52,24 @@ function pickFormats(formats: Array<Record<string, unknown>>, wantProto: "m3u8" 
     const proto = String(f.protocol || "");
     const url = String(f.url || "");
     if (!url) continue;
-    if (wantProto === "m3u8" && !proto.startsWith("m3u8")) continue;
-    if (wantProto === "https" && proto !== "https") continue;
 
     const vcodec = String(f.vcodec || "none");
     const acodec = String(f.acodec || "none");
-    const ext = String(f.ext || "");
     const note = String(f.format_note || "").toLowerCase();
+    const resolution = String(f.resolution || "");
+    const formatId = String(f.format_id || "");
     const tbr = Number(f.tbr || f.abr || 0);
+    const height = Number(f.height || 0);
 
-    if (vcodec === "none" && acodec !== "none") {
+    const isAudio =
+      (vcodec === "none" || !height) &&
+      (acodec !== "none" || resolution.includes("audio") || note.includes("audio") || formatId.startsWith("233") || formatId.startsWith("234"));
+
+    if (isAudio) {
       let score = tbr;
       if (!note.includes("dubbed")) score += 10000;
       if (note.includes("original")) score += 5000;
-      if (ext === "m4a" || acodec.startsWith("mp4a")) score += 2000;
+      if (proto.startsWith("m3u8")) score += 2000;
       if (score > bestAudioScore) {
         bestAudioScore = score;
         audioUrl = url;
@@ -133,12 +77,11 @@ function pickFormats(formats: Array<Record<string, unknown>>, wantProto: "m3u8" 
       continue;
     }
 
-    const height = Number(f.height || 0);
-    if (height >= 144 && vcodec !== "none") {
+    if (height >= 144 && vcodec !== "none" && !resolution.includes("audio")) {
       const label = `${height}p`;
       let score = tbr;
-      if (vcodec.startsWith("avc1")) score += 100000;
-      if (ext === "mp4") score += 20000;
+      if (proto.startsWith("m3u8")) score += 50000;
+      if (vcodec.startsWith("avc1")) score += 20000;
       if (acodec === "none") score += 1000;
       if (score > (qualityBestScore[label] ?? -1)) {
         qualityBestScore[label] = score;
@@ -153,41 +96,31 @@ function pickFormats(formats: Array<Record<string, unknown>>, wantProto: "m3u8" 
 const inFlight = new Map<string, Promise<Record<string, unknown>>>();
 
 async function extractFreshStreams(ytId: string) {
-  const decodedCookies = decodeCookies(YT_COOKIES);
-  const hasCookies = Boolean(decodedCookies.trim());
-  const args = ["--cache-dir", "/tmp/yt-dlp-cache", "--remote-components", "ejs:github"];
-
-  if (hasCookies) {
-    await Deno.writeTextFile("/tmp/cookies.txt", decodedCookies);
-    args.push("--cookies", "/tmp/cookies.txt");
-    args.push("--extractor-args", "youtube:player_client=default,mweb,web_safari");
-  } else {
-    args.push("--extractor-args", "youtube:player_client=visionos");
-  }
-  args.push("-J", `https://www.youtube.com/watch?v=${ytId}`);
+  // PO Token (bgutil) দিয়ে কোনো কুকি ছাড়াই সম্পূর্ণ স্বয়ংক্রিয় এক্সট্র্যাকশন
+  const args = [
+    "--cache-dir",
+    "/tmp/yt-dlp-cache",
+    "--remote-components",
+    "ejs:github",
+    "--extractor-args",
+    "youtube:player_client=tv_embedded,web,mweb",
+    "-J",
+    `https://www.youtube.com/watch?v=${ytId}`,
+  ];
 
   const cmd = new Deno.Command("yt-dlp", { args, stdout: "piped", stderr: "piped" });
   const out = await cmd.output();
   if (!out.success) {
-    throw new Error(new TextDecoder().decode(out.stderr) || "yt-dlp failed");
+    throw new Error(new TextDecoder().decode(out.stderr) || "yt-dlp extraction failed");
   }
 
   const info = JSON.parse(new TextDecoder().decode(out.stdout));
   const formats = (info.formats || []) as Array<Record<string, unknown>>;
 
-  let picked = pickFormats(formats, "m3u8");
-  if (Object.keys(picked.qualities).length <= 1) {
-    const httpsPicked = pickFormats(formats, "https");
-    if (Object.keys(httpsPicked.qualities).length > Object.keys(picked.qualities).length) {
-      picked = httpsPicked;
-    }
-  }
-
-  const { audioUrl, qualities } = picked;
+  const { audioUrl, qualities } = pickFormats(formats);
   const sampleUrl = Object.values(qualities)[0] || audioUrl;
   if (!sampleUrl) {
-    const summary = formats.map((f) => `${f.format_id}:${f.protocol}:${f.ext}`).slice(0, 15).join(", ");
-    throw new Error(`No playable formats found. Available: ${summary}`);
+    throw new Error("No stream formats found");
   }
 
   const expMatch = sampleUrl.match(/(?:\/expire\/|[?&]expire=)(\d+)/);
@@ -239,7 +172,7 @@ async function refreshExpiringVideos(forceAll = false) {
 
     const targets = rows.filter((r) => {
       if (forceAll) return true;
-      const noQualities = !r.qualities || Object.keys(r.qualities).length === 0;
+      const noQualities = !r.qualities || Object.keys(r.qualities).length <= 1;
       const after5h30m = (r.expires_at || 0) <= nowSec + 1800;
       return noQualities || after5h30m;
     });
@@ -266,6 +199,7 @@ async function refreshExpiringVideos(forceAll = false) {
   }
 }
 
+// প্রতি ১৫ মিনিটে ব্যাকগ্রাউন্ড অটো-রিফ্রেশ
 setInterval(() => {
   refreshExpiringVideos(false).catch((e) => console.error("Auto-refresh error:", e));
 }, 15 * 60 * 1000);
@@ -278,8 +212,6 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
   const url = new URL(req.url);
 
   if (url.pathname === "/") {
-    const ck = decodeCookies(YT_COOKIES);
-    const lines = ck ? ck.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).length : 0;
     let potServer = false;
     try {
       const r = await fetch("http://127.0.0.1:4416/ping");
@@ -289,9 +221,7 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
     }
     return json({
       ok: true,
-      service: "YouTube Stream Backend Running",
-      cookies_loaded: lines > 0,
-      cookies_lines: lines,
+      service: "24/7 Cloud Stream Backend (Zero-Cookie Mode)",
       pot_server: potServer,
       batch_refresh_running: batchRefreshRunning,
     });
@@ -341,7 +271,6 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
       if (!res.ok) return json({ error: data }, res.status);
 
       getOrRunExtract(ytId);
-
       return json({ ok: true, youtube_id: ytId, data }, 200);
     } catch (err) {
       return json({ error: String(err) }, 500);
