@@ -46,15 +46,16 @@ async function sbFetch(path: string, init: RequestInit = {}) {
 const inFlight = new Map<string, Promise<Record<string, unknown>>>();
 
 async function extractFreshStreams(ytId: string) {
+  const hasCookies = Boolean(YT_COOKIES.trim());
   const args = [
     "--no-cache-dir",
     "--extractor-args",
-    "youtube:player_client=visionos",
+    hasCookies ? "youtube:player_client=default,web_safari" : "youtube:player_client=visionos",
     "-J",
   ];
 
-  if (YT_COOKIES.trim()) {
-    await Deno.writeTextFile("/tmp/cookies.txt", YT_COOKIES);
+  if (hasCookies) {
+    await Deno.writeTextFile("/tmp/cookies.txt", YT_COOKIES.replace(/\r\n/g, "\n"));
     args.push("--cookies", "/tmp/cookies.txt");
   }
   args.push(`https://www.youtube.com/watch?v=${ytId}`);
@@ -101,6 +102,7 @@ async function extractFreshStreams(ytId: string) {
       const label = `${height}p`;
       let score = tbr;
       if (vcodec.startsWith("avc1")) score += 100000;
+      if (acodec === "none") score += 1000;
       if (score > (qualityBestScore[label] ?? -1)) {
         qualityBestScore[label] = score;
         qualities[label] = url;
