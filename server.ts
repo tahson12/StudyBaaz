@@ -18,6 +18,19 @@ function json(data: unknown, status = 200) {
   });
 }
 
+function decodeCookies(raw: string): string {
+  const t = raw.trim();
+  if (!t) return "";
+  if (t.includes("\t") || t.includes("# Netscape")) return t.replace(/\r\n/g, "\n");
+  try {
+    const clean = t.replace(/\s+/g, "");
+    const bytes = Uint8Array.from(atob(clean), (c) => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes).replace(/\r\n/g, "\n");
+  } catch {
+    return t;
+  }
+}
+
 function extractYoutubeId(input: string): string | null {
   const s = input.trim();
   if (/^[a-zA-Z0-9_-]{11}$/.test(s)) return s;
@@ -46,7 +59,8 @@ async function sbFetch(path: string, init: RequestInit = {}) {
 const inFlight = new Map<string, Promise<Record<string, unknown>>>();
 
 async function extractFreshStreams(ytId: string) {
-  const hasCookies = Boolean(YT_COOKIES.trim());
+  const decodedCookies = decodeCookies(YT_COOKIES);
+  const hasCookies = Boolean(decodedCookies.trim());
   const args = [
     "--no-cache-dir",
     "--extractor-args",
@@ -55,7 +69,7 @@ async function extractFreshStreams(ytId: string) {
   ];
 
   if (hasCookies) {
-    await Deno.writeTextFile("/tmp/cookies.txt", YT_COOKIES.replace(/\r\n/g, "\n"));
+    await Deno.writeTextFile("/tmp/cookies.txt", decodedCookies);
     args.push("--cookies", "/tmp/cookies.txt");
   }
   args.push(`https://www.youtube.com/watch?v=${ytId}`);
@@ -146,7 +160,14 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
   const url = new URL(req.url);
 
   if (url.pathname === "/") {
-    return json({ ok: true, service: "YouTube M3U8 Backend Running" });
+    const ck = decodeCookies(YT_COOKIES);
+    const lines = ck ? ck.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).length : 0;
+    return json({
+      ok: true,
+      service: "YouTube M3U8 Backend Running",
+      cookies_loaded: lines > 0,
+      cookies_lines: lines,
+    });
   }
 
   // List videos
