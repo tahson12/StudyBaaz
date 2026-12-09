@@ -1,0 +1,249 @@
+const PORT = Number(Deno.env.get("PORT") || 10000);
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
+const SUPABASE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+const ADMIN_PASSWORD = Deno.env.get("ADMIN_PASSWORD") || "admin123";
+const YT_COOKIES = Deno.env.get("YOUTUBE_COOKIES") || "";
+
+const corsHeaders = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "*",
+};
+
+function json(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...corsHeaders },
+  });
+}
+
+function extractYoutubeId(input: string): string | null {
+  const s = input.trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(s)) return s;
+  const m = s.match(/(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([a-zA-Z0-9_-]{11})/);
+  return m ? m[1] : null;
+}
+
+async function sbFetch(path: string, init: RequestInit = {}) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    throw new Error("SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing in Environment Variables");
+  }
+  return await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    ...init,
+    headers: {
+      apikey: SUPABASE_KEY,
+      Authorization: `Bearer ${SUPABASE_KEY}`,
+      "Content-Type": "application/json",
+      ...(init.headers || {}),
+    },
+  });
+}
+
+const inFlight = new Map<string, Promise<Record<string, unknown>>>();
+
+async function extractFreshStreams(ytId: string) {
+  const args = [
+    "--no-cache-dir",
+    "--extractor-args",
+    "youtube:player_client=visionos",
+    "-J",
+  ];
+
+  if (YT_COOKIES.trim()) {
+    await Deno.writeTextFile("/tmp/cookies.txt", YT_COOKIES);
+    args.push("--cookies", "/tmp/cookies.txt");
+  }
+  args.push(`https://www.youtube.com/watch?v=${ytId}`);
+
+  const cmd = new Deno.Command("yt-dlp", { args, stdout: "piped", stderr: "piped" });
+  const out = await cmd.output();
+  if (!out.success) {
+    throw new Error(new TextDecoder().decode(out.stderr) || "yt-dlp failed");
+  }
+
+  const info = JSON.parse(new TextDecoder().decode(out.stdout));
+  const formats = (info.formats || []) as Array<Record<string, unknown>>;
+
+  let audioUrl = "";
+  let bestAudioScore = -1;
+  const qualities: Record<string, string> = {};
+  const qualityBestScore: Record<string, number> = {};
+
+  for (const f of formats) {
+    const proto = String(f.protocol || "");
+    const url = String(f.url || "");
+    if (!url || !proto.startsWith("m3u8")) continue;
+
+    const vcodec = String(f.vcodec || "none");
+    const acodec = String(f.acodec || "none");
+    const note = String(f.format_note || "").toLowerCase();
+    const tbr = Number(f.tbr || f.abr || 0);
+
+    // Audio only
+    if (vcodec === "none" && acodec !== "none") {
+      let score = tbr;
+      if (!note.includes("dubbed")) score += 10000;
+      if (note.includes("original")) score += 5000;
+      if (score > bestAudioScore) {
+        bestAudioScore = score;
+        audioUrl = url;
+      }
+      continue;
+    }
+
+    // Video (or combined)
+    const height = Number(f.height || 0);
+    if (height >= 144) {
+      const label = `${height}p`;
+      let score = tbr;
+      if (vcodec.startsWith("avc1")) score += 100000; // H.264 priority
+      if (score > (qualityBestScore[label] ?? -1)) {
+        qualityBestScore[label] = score;
+        qualities[label] = url;
+      }
+    }
+  }
+
+  const sampleUrl = Object.values(qualities)[0] || audioUrl;
+  if (!sampleUrl) throw new Error("No m3u8 formats found for this video");
+
+  const expMatch = sampleUrl.match(/\/expire\/(\d+)\//);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expiresAt = expMatch ? parseInt(expMatch[1], 10) - 1800 : nowSec + 18000;
+
+  const payload = {
+    youtube_id: ytId,
+    title: String(info.title || ytId),
+    duration: Math.round(Number(info.duration || 0)),
+    audio_url: audioUrl,
+    qualities,
+    expires_at: expiresAt,
+  };
+
+  await sbFetch("videos?on_conflict=youtube_id", {
+    method: "POST",
+    headers: { Prefer: "resolution=merge-duplicates" },
+    body: JSON.stringify(payload),
+  });
+
+  return payload;
+}
+
+Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: corsHeaders });
+  }
+
+  const url = new URL(req.url);
+
+  if (url.pathname === "/") {
+    return json({ ok: true, service: "YouTube M3U8 Backend Running" });
+  }
+
+  // List videos
+  if (url.pathname === "/api/videos" && req.method === "GET") {
+    try {
+      const res = await sbFetch("videos?select=youtube_id,title,duration,created_at&order=created_at.desc");
+      const rows = await res.json();
+      return json(rows, res.status);
+    } catch (err) {
+      return json({ error: String(err) }, 500);
+    }
+  }
+
+  // Add/Submit a video link
+  if (url.pathname === "/api/videos" && req.method === "POST") {
+    try {
+      const pass = req.headers.get("x-admin-password") || "";
+      if (pass !== ADMIN_PASSWORD) return json({ error: "Wrong admin password" }, 401);
+
+      const body = await req.json().catch(() => ({}));
+      const ytId = extractYoutubeId(String(body.url || ""));
+      if (!ytId) return json({ error: "Invalid YouTube URL" }, 400);
+
+      const res = await sbFetch("videos?on_conflict=youtube_id", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+        body: JSON.stringify({
+          youtube_id: ytId,
+          title: body.title ? String(body.title) : `Video (${ytId})`,
+        }),
+      });
+      const data = await res.json();
+      return json({ ok: true, youtube_id: ytId, data }, res.ok ? 200 : 500);
+    } catch (err) {
+      return json({ error: String(err) }, 500);
+    }
+  }
+
+  // Get fresh or cached stream links
+  if (url.pathname.startsWith("/api/play/") && req.method === "GET") {
+    const ytId = extractYoutubeId(url.pathname.replace("/api/play/", ""));
+    if (!ytId) return json({ error: "Invalid Video ID" }, 400);
+
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const dbRes = await sbFetch(`videos?youtube_id=eq.${ytId}&select=*`);
+      const rows = await dbRes.json();
+      const row = Array.isArray(rows) ? rows[0] : null;
+
+      if (row && row.expires_at > nowSec + 600 && row.qualities && Object.keys(row.qualities).length > 0) {
+        return json({ ...row, cached: true });
+      }
+
+      let task = inFlight.get(ytId);
+      if (!task) {
+        task = extractFreshStreams(ytId).finally(() => inFlight.delete(ytId));
+        inFlight.set(ytId, task);
+      }
+      const fresh = await task;
+      return json({ ...fresh, cached: false });
+    } catch (err) {
+      return json({ error: String(err) }, 500);
+    }
+  }
+
+  // HLS CORS & IP Proxy
+  if (url.pathname === "/proxy" && req.method === "GET") {
+    const target = url.searchParams.get("url");
+    if (!target || (!target.startsWith("https://") && !target.startsWith("http://"))) {
+      return new Response("Invalid URL", { status: 400, headers: corsHeaders });
+    }
+
+    const reqHeaders = new Headers();
+    reqHeaders.set("user-agent", req.headers.get("user-agent") || "Mozilla/5.0");
+    const range = req.headers.get("range");
+    if (range) reqHeaders.set("range", range);
+
+    const upstream = await fetch(target, { headers: reqHeaders });
+    const headers = new Headers(corsHeaders);
+    for (const h of ["content-type", "content-range", "accept-ranges", "content-length"]) {
+      const val = upstream.headers.get(h);
+      if (val) headers.set(h, val);
+    }
+    headers.set("access-control-expose-headers", "*");
+
+    const ct = upstream.headers.get("content-type") || "";
+    if (target.includes(".m3u8") || ct.includes("mpegurl")) {
+      const text = await upstream.text();
+      const base = new URL(target);
+      const fixed = text
+        .split(/\r?\n/)
+        .map((line) => {
+          const t = line.trim();
+          if (!t) return line;
+          if (t.startsWith("#")) {
+            return line.replace(/URI="([^"]+)"/g, (_, u) => `URI="${new URL(u, base).href}"`);
+          }
+          return new URL(t, base).href;
+        })
+        .join("\n");
+      headers.delete("content-length");
+      return new Response(fixed, { status: upstream.status, headers });
+    }
+
+    return new Response(upstream.body, { status: upstream.status, headers });
+  }
+
+  return json({ error: "Not Found" }, 404);
+});
