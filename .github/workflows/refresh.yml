@@ -1,0 +1,13 @@
+name: Auto Refresh Streams
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/30 * * * *'
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render Auto-Refresh
+        run: |
+          curl -sS "https://yt-stream-api-f2p2.onrender.com/api/refresh-all?key=${{ secrets.ADMIN_PASSWORD }}"
