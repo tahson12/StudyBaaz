@@ -155,7 +155,7 @@ const inFlight = new Map<string, Promise<Record<string, unknown>>>();
 async function extractFreshStreams(ytId: string) {
   const decodedCookies = decodeCookies(YT_COOKIES);
   const hasCookies = Boolean(decodedCookies.trim());
-  const args = ["--no-cache-dir"];
+  const args = ["--cache-dir", "/tmp/yt-dlp-cache", "--remote-components", "ejs:github"];
 
   if (hasCookies) {
     await Deno.writeTextFile("/tmp/cookies.txt", decodedCookies);
