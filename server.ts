@@ -19,16 +19,62 @@ function json(data: unknown, status = 200) {
 }
 
 function decodeCookies(raw: string): string {
-  const t = raw.trim();
+  let t = raw.trim();
   if (!t) return "";
-  if (t.includes("\t") || t.includes("# Netscape")) return t.replace(/\r\n/g, "\n");
-  try {
-    const clean = t.replace(/\s+/g, "");
-    const bytes = Uint8Array.from(atob(clean), (c) => c.charCodeAt(0));
-    return new TextDecoder().decode(bytes).replace(/\r\n/g, "\n");
-  } catch {
-    return t;
+
+  if (!t.includes("\t") && !t.startsWith("#") && !t.startsWith("[") && !t.startsWith("{")) {
+    try {
+      const clean = t.replace(/\s+/g, "");
+      const bytes = Uint8Array.from(atob(clean), (c) => c.charCodeAt(0));
+      if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+        t = new TextDecoder("utf-16le").decode(bytes.slice(2));
+      } else {
+        t = new TextDecoder("utf-8").decode(bytes);
+      }
+    } catch {
+      // keep t as-is
+    }
   }
+
+  t = t.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+
+  if (t.startsWith("[")) {
+    try {
+      const arr = JSON.parse(t);
+      if (Array.isArray(arr)) {
+        const out = ["# Netscape HTTP Cookie File"];
+        for (const c of arr) {
+          if (!c || !c.domain || !c.name) continue;
+          const domain = String(c.domain);
+          const sub = domain.startsWith(".") ? "TRUE" : "FALSE";
+          const path = String(c.path || "/");
+          const secure = c.secure ? "TRUE" : "FALSE";
+          const exp = c.expirationDate ? Math.floor(Number(c.expirationDate)) : 0;
+          out.push(`${domain}\t${sub}\t${path}\t${secure}\t${exp}\t${c.name}\t${c.value ?? ""}`);
+        }
+        return out.join("\n") + "\n";
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const lines = t.split("\n").map((l) => l.trimEnd());
+  while (lines.length && !lines[0].trim()) lines.shift();
+
+  const fixedLines = lines.map((line) => {
+    const s = line.trim();
+    if (!s || s.startsWith("#")) return line;
+    if (s.includes("\t")) return s;
+    const m = s.match(/^(\S+)\s+(TRUE|FALSE)\s+(\S+)\s+(TRUE|FALSE)\s+(\d+)\s+(\S+)\s+(.*)$/i);
+    if (m) return `${m[1]}\t${m[2].toUpperCase()}\t${m[3]}\t${m[4].toUpperCase()}\t${m[5]}\t${m[6]}\t${m[7]}`;
+    return s;
+  });
+
+  if (fixedLines.length && !/^#\s*(Netscape\s+)?HTTP\s+Cookie\s+File/i.test(fixedLines[0])) {
+    fixedLines.unshift("# Netscape HTTP Cookie File");
+  }
+  return fixedLines.join("\n") + "\n";
 }
 
 function extractYoutubeId(input: string): string | null {
@@ -56,6 +102,56 @@ async function sbFetch(path: string, init: RequestInit = {}) {
   });
 }
 
+function pickFormats(formats: Array<Record<string, unknown>>, wantProto: "m3u8" | "https") {
+  let audioUrl = "";
+  let bestAudioScore = -1;
+  const qualities: Record<string, string> = {};
+  const qualityBestScore: Record<string, number> = {};
+
+  for (const f of formats) {
+    const proto = String(f.protocol || "");
+    const url = String(f.url || "");
+    if (!url) continue;
+    if (wantProto === "m3u8" && !proto.startsWith("m3u8")) continue;
+    if (wantProto === "https" && proto !== "https") continue;
+
+    const vcodec = String(f.vcodec || "none");
+    const acodec = String(f.acodec || "none");
+    const ext = String(f.ext || "");
+    const note = String(f.format_note || "").toLowerCase();
+    const tbr = Number(f.tbr || f.abr || 0);
+
+    // Audio only
+    if (vcodec === "none" && acodec !== "none") {
+      let score = tbr;
+      if (!note.includes("dubbed")) score += 10000;
+      if (note.includes("original")) score += 5000;
+      if (ext === "m4a" || acodec.startsWith("mp4a")) score += 2000;
+      if (score > bestAudioScore) {
+        bestAudioScore = score;
+        audioUrl = url;
+      }
+      continue;
+    }
+
+    // Video (or combined)
+    const height = Number(f.height || 0);
+    if (height >= 144 && vcodec !== "none") {
+      const label = `${height}p`;
+      let score = tbr;
+      if (vcodec.startsWith("avc1")) score += 100000;
+      if (ext === "mp4") score += 20000;
+      if (acodec === "none") score += 1000;
+      if (score > (qualityBestScore[label] ?? -1)) {
+        qualityBestScore[label] = score;
+        qualities[label] = url;
+      }
+    }
+  }
+
+  return { audioUrl, qualities };
+}
+
 const inFlight = new Map<string, Promise<Record<string, unknown>>>();
 
 async function extractFreshStreams(ytId: string) {
@@ -64,7 +160,7 @@ async function extractFreshStreams(ytId: string) {
   const args = [
     "--no-cache-dir",
     "--extractor-args",
-    hasCookies ? "youtube:player_client=default,web_safari" : "youtube:player_client=visionos",
+    hasCookies ? "youtube:player_client=default,tv,web_safari" : "youtube:player_client=visionos",
     "-J",
   ];
 
@@ -83,51 +179,20 @@ async function extractFreshStreams(ytId: string) {
   const info = JSON.parse(new TextDecoder().decode(out.stdout));
   const formats = (info.formats || []) as Array<Record<string, unknown>>;
 
-  let audioUrl = "";
-  let bestAudioScore = -1;
-  const qualities: Record<string, string> = {};
-  const qualityBestScore: Record<string, number> = {};
-
-  for (const f of formats) {
-    const proto = String(f.protocol || "");
-    const url = String(f.url || "");
-    if (!url || !proto.startsWith("m3u8")) continue;
-
-    const vcodec = String(f.vcodec || "none");
-    const acodec = String(f.acodec || "none");
-    const note = String(f.format_note || "").toLowerCase();
-    const tbr = Number(f.tbr || f.abr || 0);
-
-    // Audio only
-    if (vcodec === "none" && acodec !== "none") {
-      let score = tbr;
-      if (!note.includes("dubbed")) score += 10000;
-      if (note.includes("original")) score += 5000;
-      if (score > bestAudioScore) {
-        bestAudioScore = score;
-        audioUrl = url;
-      }
-      continue;
-    }
-
-    // Video (or combined)
-    const height = Number(f.height || 0);
-    if (height >= 144) {
-      const label = `${height}p`;
-      let score = tbr;
-      if (vcodec.startsWith("avc1")) score += 100000;
-      if (acodec === "none") score += 1000;
-      if (score > (qualityBestScore[label] ?? -1)) {
-        qualityBestScore[label] = score;
-        qualities[label] = url;
-      }
-    }
+  // Try m3u8 first, fallback to https (mp4/m4a) automatically
+  let picked = pickFormats(formats, "m3u8");
+  if (Object.keys(picked.qualities).length === 0) {
+    picked = pickFormats(formats, "https");
   }
 
+  const { audioUrl, qualities } = picked;
   const sampleUrl = Object.values(qualities)[0] || audioUrl;
-  if (!sampleUrl) throw new Error("No m3u8 formats found for this video");
+  if (!sampleUrl) {
+    const summary = formats.map((f) => `${f.format_id}:${f.protocol}:${f.ext}`).slice(0, 15).join(", ");
+    throw new Error(`No playable formats found. Available: ${summary}`);
+  }
 
-  const expMatch = sampleUrl.match(/\/expire\/(\d+)\//);
+  const expMatch = sampleUrl.match(/(?:\/expire\/|[?&]expire=)(\d+)/);
   const nowSec = Math.floor(Date.now() / 1000);
   const expiresAt = expMatch ? parseInt(expMatch[1], 10) - 1800 : nowSec + 18000;
 
@@ -164,13 +229,14 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
     const lines = ck ? ck.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).length : 0;
     return json({
       ok: true,
-      service: "YouTube M3U8 Backend Running",
+      service: "YouTube Stream Backend Running",
       cookies_loaded: lines > 0,
       cookies_lines: lines,
+      has_netscape_header: /^#\s*(Netscape\s+)?HTTP\s+Cookie\s+File/i.test(ck),
+      has_tabs: ck.includes("\t"),
     });
   }
 
-  // List videos
   if (url.pathname === "/api/videos" && req.method === "GET") {
     try {
       const res = await sbFetch("videos?select=youtube_id,title,duration,created_at&order=created_at.desc");
@@ -181,7 +247,6 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
     }
   }
 
-  // Add/Submit a video link
   if (url.pathname === "/api/videos" && req.method === "POST") {
     try {
       const pass = req.headers.get("x-admin-password") || "";
@@ -207,7 +272,6 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
     }
   }
 
-  // Get fresh or cached stream links
   if (url.pathname.startsWith("/api/play/") && req.method === "GET") {
     const ytId = extractYoutubeId(url.pathname.replace("/api/play/", ""));
     if (!ytId) return json({ error: "Invalid Video ID" }, 400);
@@ -234,7 +298,6 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
     }
   }
 
-  // HLS CORS & IP Proxy
   if (url.pathname === "/proxy" && req.method === "GET") {
     const target = url.searchParams.get("url");
     if (!target || (!target.startsWith("https://") && !target.startsWith("http://"))) {
