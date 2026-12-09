@@ -121,7 +121,6 @@ function pickFormats(formats: Array<Record<string, unknown>>, wantProto: "m3u8" 
     const note = String(f.format_note || "").toLowerCase();
     const tbr = Number(f.tbr || f.abr || 0);
 
-    // Audio only
     if (vcodec === "none" && acodec !== "none") {
       let score = tbr;
       if (!note.includes("dubbed")) score += 10000;
@@ -134,7 +133,6 @@ function pickFormats(formats: Array<Record<string, unknown>>, wantProto: "m3u8" 
       continue;
     }
 
-    // Video (or combined)
     const height = Number(f.height || 0);
     if (height >= 144 && vcodec !== "none") {
       const label = `${height}p`;
@@ -160,7 +158,7 @@ async function extractFreshStreams(ytId: string) {
   const args = [
     "--no-cache-dir",
     "--extractor-args",
-    hasCookies ? "youtube:player_client=default,tv,web_safari" : "youtube:player_client=visionos",
+    hasCookies ? "youtube:player_client=web_safari,tv" : "youtube:player_client=visionos",
     "-J",
   ];
 
@@ -179,10 +177,12 @@ async function extractFreshStreams(ytId: string) {
   const info = JSON.parse(new TextDecoder().decode(out.stdout));
   const formats = (info.formats || []) as Array<Record<string, unknown>>;
 
-  // Try m3u8 first, fallback to https (mp4/m4a) automatically
   let picked = pickFormats(formats, "m3u8");
-  if (Object.keys(picked.qualities).length === 0) {
-    picked = pickFormats(formats, "https");
+  if (Object.keys(picked.qualities).length <= 1) {
+    const httpsPicked = pickFormats(formats, "https");
+    if (Object.keys(httpsPicked.qualities).length > Object.keys(picked.qualities).length) {
+      picked = httpsPicked;
+    }
   }
 
   const { audioUrl, qualities } = picked;
@@ -192,9 +192,10 @@ async function extractFreshStreams(ytId: string) {
     throw new Error(`No playable formats found. Available: ${summary}`);
   }
 
+  // Real YouTube expiry (~6h from generation)
   const expMatch = sampleUrl.match(/(?:\/expire\/|[?&]expire=)(\d+)/);
   const nowSec = Math.floor(Date.now() / 1000);
-  const expiresAt = expMatch ? parseInt(expMatch[1], 10) - 1800 : nowSec + 18000;
+  const expiresAt = expMatch ? parseInt(expMatch[1], 10) : nowSec + 21600;
 
   const payload = {
     youtube_id: ytId,
@@ -217,6 +218,63 @@ async function extractFreshStreams(ytId: string) {
   return payload;
 }
 
+function getOrRunExtract(ytId: string) {
+  let task = inFlight.get(ytId);
+  if (!task) {
+    task = extractFreshStreams(ytId).finally(() => inFlight.delete(ytId));
+    task.catch(() => {});
+    inFlight.set(ytId, task);
+  }
+  return task;
+}
+
+let batchRefreshRunning = false;
+
+// Refresh videos older than 5h 30m (<= 30 mins remaining before 6h expiry)
+async function refreshExpiringVideos(forceAll = false) {
+  if (batchRefreshRunning) return { started: false, reason: "Already running" };
+  batchRefreshRunning = true;
+
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const res = await sbFetch("videos?select=youtube_id,expires_at,qualities");
+    const rows = (await res.json()) as Array<{ youtube_id: string; expires_at: number; qualities: Record<string, string> }>;
+    if (!Array.isArray(rows)) return { started: false, reason: "Invalid DB response" };
+
+    const targets = rows.filter((r) => {
+      if (forceAll) return true;
+      const noQualities = !r.qualities || Object.keys(r.qualities).length === 0;
+      const after5h30m = (r.expires_at || 0) <= nowSec + 1800; // <= 30m left (5h30m passed)
+      return noQualities || after5h30m;
+    });
+
+    (async () => {
+      try {
+        for (const item of targets) {
+          try {
+            await getOrRunExtract(item.youtube_id);
+          } catch (e) {
+            console.error("Refresh failed for", item.youtube_id, e);
+          }
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      } finally {
+        batchRefreshRunning = false;
+      }
+    })();
+
+    return { started: true, total: rows.length, refreshing: targets.length };
+  } catch (e) {
+    batchRefreshRunning = false;
+    throw e;
+  }
+}
+
+// Built-in auto-check every 15 minutes
+setInterval(() => {
+  refreshExpiringVideos(false).catch((e) => console.error("Auto-refresh error:", e));
+}, 15 * 60 * 1000);
+
 Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -234,12 +292,26 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
       cookies_lines: lines,
       has_netscape_header: /^#\s*(Netscape\s+)?HTTP\s+Cookie\s+File/i.test(ck),
       has_tabs: ck.includes("\t"),
+      batch_refresh_running: batchRefreshRunning,
     });
+  }
+
+  // Trigger refresh (for 1-click Admin button, Cron-Job, or GitHub Actions)
+  if (url.pathname === "/api/refresh-all") {
+    const pass = req.headers.get("x-admin-password") || url.searchParams.get("key") || "";
+    if (pass !== ADMIN_PASSWORD) return json({ error: "Wrong admin password" }, 401);
+    const force = url.searchParams.get("force") === "1";
+    try {
+      const result = await refreshExpiringVideos(force);
+      return json({ ok: true, ...result });
+    } catch (err) {
+      return json({ error: String(err) }, 500);
+    }
   }
 
   if (url.pathname === "/api/videos" && req.method === "GET") {
     try {
-      const res = await sbFetch("videos?select=youtube_id,title,duration,created_at&order=created_at.desc");
+      const res = await sbFetch("videos?select=youtube_id,title,duration,expires_at,created_at&order=created_at.desc");
       const rows = await res.json();
       return json(rows, res.status);
     } catch (err) {
@@ -262,10 +334,15 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
         body: JSON.stringify({
           youtube_id: ytId,
           title: body.title ? String(body.title) : `Video (${ytId})`,
+          expires_at: 0,
         }),
       });
       const data = await res.json();
       if (!res.ok) return json({ error: data }, res.status);
+
+      // Background pre-warm immediately on submit
+      getOrRunExtract(ytId);
+
       return json({ ok: true, youtube_id: ytId, data }, 200);
     } catch (err) {
       return json({ error: String(err) }, 500);
@@ -282,16 +359,12 @@ Deno.serve({ port: PORT, hostname: "0.0.0.0" }, async (req) => {
       const rows = await dbRes.json();
       const row = Array.isArray(rows) ? rows[0] : null;
 
-      if (row && row.expires_at > nowSec + 600 && row.qualities && Object.keys(row.qualities).length > 0) {
+      // Fast load from DB if not yet expired (> 2 mins remaining)
+      if (row && row.expires_at > nowSec + 120 && row.qualities && Object.keys(row.qualities).length > 0) {
         return json({ ...row, cached: true });
       }
 
-      let task = inFlight.get(ytId);
-      if (!task) {
-        task = extractFreshStreams(ytId).finally(() => inFlight.delete(ytId));
-        inFlight.set(ytId, task);
-      }
-      const fresh = await task;
+      const fresh = await getOrRunExtract(ytId);
       return json({ ...fresh, cached: false });
     } catch (err) {
       return json({ error: String(err) }, 500);
